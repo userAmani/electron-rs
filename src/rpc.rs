@@ -361,6 +361,8 @@ pub mod window {
   }
 
   requests! {
+    /// Building the OS window and its first webview queues behind Electron's own startup and first paint,
+    /// so the 5s default killed legitimate cold starts with `failed to create window` (issue #1546 class).
     Create {
       window_id: u32,
       #[serde(default)] window: Config,
@@ -371,7 +373,7 @@ pub mod window {
       #[serde(skip_serializing_if = "Option::is_none")] window_icon: Option<CreationIcon>,
       #[serde(skip_serializing_if = "Option::is_none")] icon: Option<String>,
       #[serde(skip_serializing_if = "Option::is_none")] app_details: Option<AppDetails>,
-    } => Created, "window.create";
+    } => Created, "window.create", timeout = 60;
     Ready { window_id: u32 } => (), "window.ready", deferred = true;
     SetTitle { window_id: u32, title: String } => (), "window.setTitle";
     Geometry { window_id: u32 } => WindowGeometry, "window.geometry";
@@ -699,7 +701,7 @@ pub mod protocol {
   pub struct AuthenticatedHost { pub id: String, pub document_url: String, pub backend_origin: String }
 
   requests! {
-    AuthenticateHost { url: String } => AuthenticatedHost, "webHost.authenticate", deferred = true, timeout = 35;
+    AuthenticateHost { url: String } => AuthenticatedHost, "webHost.authenticate", deferred = true, timeout = 60;
     HostCookieHeader { host_id: String } => String, "webHost.cookieHeader", deferred = true;
     BindHost { webview_id: u32, host_id: String } => (), "webHost.bind";
     Register { scheme: String } => (), "protocol.register";
@@ -1121,6 +1123,18 @@ mod tests {
   }
 
   #[test]
+  fn host_authentication_outlasts_the_generic_rpc_timeout() {
+    assert_eq!(
+      protocol::AuthenticateHost { url: "http://127.0.0.1:3080/?token=t".into() }.timeout(),
+      std::time::Duration::from_secs(60)
+    );
+    assert_eq!(
+      protocol::HostCookieHeader { host_id: "id".into() }.timeout(),
+      std::time::Duration::from_secs(5)
+    );
+  }
+
+  #[test]
   fn asynchronous_work_is_deferred_but_native_popup_answers_are_not() {
     assert!(window::SetFullscreen {
       window_id: 1,
@@ -1137,6 +1151,8 @@ mod tests {
     .deferred());
     assert!(webview::OpenDevtools { webview_id: 1 }.timeout().as_secs() > 10);
     assert!(window::Unminimize { window_id: 1 }.timeout().as_secs() > 10);
+    let create: window::Create = serde_json::from_value(json!({"windowId": 1})).unwrap();
+    assert!(create.timeout().as_secs() > 10);
     assert!(!protocol::Register {
       scheme: "example".into()
     }
