@@ -11,7 +11,10 @@ import { fileURLToPath } from 'node:url'
 const require = createRequire(import.meta.url)
 const article = 'https://web.shuiwujia.com/pc/detail?id=fixture&type=article#section'
 const external = 'https://web.shuiwujia.com.example.test/pc/detail?id=fixture'
-const storageKey = 'waterbuddy-portal-token'
+const tasks = 'https://ai.shuiwujia.com/tasks?tab=mine#active'
+const websiteLookalike = 'https://ai.shuiwujia.com.example.test/tasks'
+const platformPath = '/api/waterbuddy/portal/token'
+const websitePath = '/api/waterbuddy/portal/waterplusai-token'
 
 async function run() {
   if (process.versions.electron) return verify()
@@ -45,9 +48,10 @@ async function verify() {
   const requests = []
   const server = createServer((request, response) => {
     if (request.url === '/launch') { response.writeHead(303, { location: '/', 'set-cookie': 'core=synthetic' }).end(); return }
-    if (request.url === '/api/waterbuddy/portal/token') {
-      requests.push({ method: request.method, guard: request.headers['x-waterbuddy-portal'], cookie: request.headers.cookie })
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: signedIn ? 'fixture-platform-token' : '' }))
+    if (request.url === platformPath || request.url === websitePath) {
+      requests.push({ path: request.url, method: request.method, guard: request.headers['x-waterbuddy-portal'], cookie: request.headers.cookie, fetchSite: request.headers['sec-fetch-site'] })
+      const token = request.url === websitePath ? 'fixture-ai-token' : 'fixture-platform-token'
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: signedIn ? token : '' }))
       return
     }
     if (request.url === '/api/waterbuddy/logout') { signedIn = false; response.writeHead(200).end('{}'); return }
@@ -85,14 +89,22 @@ async function verify() {
       return { webviewId, contents }
     }
     const { webviewId, contents } = await openCore()
+    const installedProtocols = new Set()
     async function openPreview(name, url) {
       const reservation = factory.acquireBrowserGuest(webviewId, name)
       const previewSession = session.fromPartition(reservation.partition)
-      previewSession.protocol.handle('https', request => {
-        assert.equal(new URL(request.url).searchParams.has('waterbuddy_token'), false)
-        assert.equal(request.headers.has('authorization'), false)
-        return new Response(`<script>window.tokenAtStart = sessionStorage.getItem(${JSON.stringify(storageKey)})</script>`, { headers: { 'content-type': 'text/html' } })
-      })
+      if (!installedProtocols.has(reservation.partition)) {
+        installedProtocols.add(reservation.partition)
+        previewSession.protocol.handle('https', request => {
+          assert.equal(new URL(request.url).searchParams.has('waterbuddy_token'), false)
+          assert.equal(request.url.includes('fixture-ai-token'), false)
+          assert.equal(request.headers.has('authorization'), false)
+          return new Response(`<script>window.tokensAtStart = {
+            platform: sessionStorage.getItem('waterbuddy-portal-token'),
+            website: localStorage.getItem('token'),
+          }</script>`, { headers: { 'content-type': 'text/html' } })
+        })
+      }
       const spec = JSON.stringify(reservation)
       const id = await contents.executeJavaScript(`new Promise((resolve, reject) => {
         const spec = ${spec};
@@ -108,23 +120,39 @@ async function verify() {
       await guest.loadURL(url)
       return guest
     }
+    const portalRequest = path => ({ path, method: 'POST', guard: '1', cookie: 'core=synthetic', fetchSite: undefined })
+    const tokens = guest => guest.executeJavaScript('window.tokensAtStart')
     const guest = await openPreview('article', article)
     assert.equal(guest.getURL(), article)
-    assert.deepEqual(requests, [{ method: 'POST', guard: '1', cookie: 'core=synthetic' }])
-    assert.equal(await guest.executeJavaScript('window.tokenAtStart'), 'fixture-platform-token')
+    assert.deepEqual(await tokens(guest), { platform: 'fixture-platform-token', website: null })
+    const website = await openPreview('tasks', tasks)
+    assert.equal(website.getURL(), tasks)
+    assert.deepEqual(await tokens(website), { platform: null, website: 'fixture-ai-token' })
+    assert.equal(await website.executeJavaScript(`history.pushState({}, '', '/another-page'); localStorage.getItem('token')`), 'fixture-ai-token')
+    assert.equal(new URL(website.getURL()).pathname, '/another-page')
     const other = await openPreview('external', external)
-    assert.equal(await other.executeJavaScript('window.tokenAtStart'), null)
-    assert.equal(requests.length, 1)
+    assert.deepEqual(await tokens(other), { platform: null, website: null })
+    const lookalike = await openPreview('website-lookalike', websiteLookalike)
+    assert.deepEqual(await tokens(lookalike), { platform: null, website: null })
+    const rendererStatus = await contents.executeJavaScript(`fetch(${JSON.stringify(websitePath)}, {
+      method: 'POST', headers: { 'x-waterbuddy-portal': '1' },
+    }).then(response => response.status, () => 0)`)
+    assert.ok([0, 403].includes(rendererStatus))
+    assert.deepEqual(requests, [portalRequest(platformPath), portalRequest(websitePath)])
     const logoutWindow = await openCore()
-    const closed = once(guest, 'destroyed')
+    const closed = Promise.all([once(guest, 'destroyed'), once(website, 'destroyed')])
     const logoutStatus = await logoutWindow.contents.executeJavaScript('fetch("/api/waterbuddy/logout", { method: "POST" }).then(response => response.status)')
     assert.equal(logoutStatus, 200)
     await closed
     assert.equal(other.isDestroyed(), false)
-    const anonymous = await openPreview('anonymous', article)
-    assert.equal(await anonymous.executeJavaScript('window.tokenAtStart'), null)
-    assert.equal(requests.length, 2)
-    console.log('WaterPlus preview login, isolation and logout: PASS')
+    assert.equal(lookalike.isDestroyed(), false)
+    const anonymousArticle = await openPreview('anonymous-article', article)
+    assert.deepEqual(await tokens(anonymousArticle), { platform: null, website: null })
+    const anonymousWebsite = await openPreview('tasks', tasks)
+    assert.deepEqual(await tokens(anonymousWebsite), { platform: null, website: null })
+    assert.equal(await anonymousWebsite.executeJavaScript('localStorage.getItem("waterplusai-desktop-login")'), null)
+    assert.deepEqual(requests, [portalRequest(platformPath), portalRequest(websitePath), portalRequest(platformPath), portalRequest(websitePath)])
+    console.log('Water Window and WaterPlusAI preview login, isolation and logout: PASS')
     app.exit(0)
   } catch (error) {
     console.error(error)

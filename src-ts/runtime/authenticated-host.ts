@@ -9,6 +9,7 @@ type Binding = { owner?: Webview; host?: Host; retiredOrigin?: string }
 const SESSION_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const PERSISTENT_PARTITION = 'persist:electron-authenticated-'
 const EPHEMERAL_PARTITION = 'electron-authenticated-'
+const WATERPLUSAI_PREVIEW_TOKEN_PATH = '/api/waterbuddy/portal/waterplusai-token'
 
 export class AuthenticatedHosts {
   private readonly hosts = new Map<string, Host>()
@@ -47,6 +48,7 @@ export class AuthenticatedHosts {
     target.webRequest.onBeforeSendHeaders((details, callback) => {
       const host = binding.host
       if (!host || !this.matches(details.url, host.backendOrigin)) { callback({}); return }
+      if (new URL(details.url).pathname === WATERPLUSAI_PREVIEW_TOKEN_PATH) { callback({ cancel: true }); return }
       const headers = Object.fromEntries(Object.entries(details.requestHeaders).map(([name, value]) => [name.toLowerCase(), value]))
       if (details.webContentsId !== binding.owner?.contentsId || (headers.origin !== undefined && headers.origin !== host.backendOrigin)) { callback({ cancel: true }); return }
       callback({ requestHeaders: { ...headers, origin: host.backendOrigin, cookie: host.cookie, 'sec-fetch-site': 'same-origin' } })
@@ -83,6 +85,7 @@ export class AuthenticatedHosts {
     if (binding?.retiredOrigin === url.origin) return Promise.resolve(new Response(null, { status: 503 }))
     const host = binding?.host
     if (!host || url.origin !== host.backendOrigin) return undefined
+    if (url.pathname === WATERPLUSAI_PREVIEW_TOKEN_PATH) return Promise.resolve(new Response(null, { status: 403 }))
     const response = this.forward(request, host)
     const owner = binding.owner
     const listener = owner && this.portalIdentityListeners.get(owner)
@@ -104,14 +107,15 @@ export class AuthenticatedHosts {
     this.portalIdentityListeners.set(owner, listener)
   }
 
-  async readPortalToken(owner: Webview): Promise<string | undefined> {
+  async readPortalToken(owner: Webview, portal: 'waterplusai' | 'water-window'): Promise<string | undefined> {
     const binding = this.sessions.get(owner.contents.session)
     const host = binding?.host
     if (!host || binding.owner !== owner || owner.trustedOrigin !== host.backendOrigin) return
     if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(host.backendOrigin).hostname)) return
-    const response = await this.forward(new Request(new URL('/api/waterbuddy/portal/token', host.backendOrigin), {
+    const path = portal === 'waterplusai' ? WATERPLUSAI_PREVIEW_TOKEN_PATH : '/api/waterbuddy/portal/token'
+    const response = await this.forward(new Request(new URL(path, host.backendOrigin), {
       method: 'POST', headers: { 'x-waterbuddy-portal': '1', 'cache-control': 'no-store' },
-      signal: AbortSignal.timeout(1200),
+      signal: AbortSignal.timeout(portal === 'waterplusai' ? 4000 : 1200),
     }), host)
     if (!response.ok) { await response.body?.cancel(); return }
     const { token } = await response.json()

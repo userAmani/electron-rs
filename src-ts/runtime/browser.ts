@@ -7,16 +7,20 @@ import type { Webview } from './webview'
 import type { Transport } from '../socket/transport'
 import type { AuthenticatedHosts } from './authenticated-host'
 
-type PortalHandoff = { url: string; expiresAt: number; token?: string }
+type PortalDestination = { url: string; portal: 'waterplusai' | 'water-window' }
+type PortalHandoff = PortalDestination & { expiresAt: number; token?: string }
 type Lease = { owner: Webview; partition: string; frame: WebContents['mainFrame']; attached: boolean; guest?: WebContents; portal?: PortalHandoff; portalSignedIn?: boolean }
 
-function portalArticle(value: string): string | undefined {
+function portalDestination(value: string): PortalDestination | undefined {
   if (!URL.canParse(value)) return
   const url = new URL(value)
-  if (url.origin !== 'https://web.shuiwujia.com' || !['/pc/detail', '/pc/detail/'].includes(url.pathname) || url.username || url.password ||
-    url.searchParams.has('waterbuddy_token') || url.searchParams.has('waterbuddy_logout')) return
+  if (url.username || url.password) return
   url.hash = ''
-  return url.href
+  if (url.origin === 'https://ai.shuiwujia.com') return { url: url.href, portal: 'waterplusai' }
+  if (url.origin === 'https://web.shuiwujia.com' && ['/pc/detail', '/pc/detail/'].includes(url.pathname) &&
+    !url.searchParams.has('waterbuddy_token') && !url.searchParams.has('waterbuddy_logout')) {
+    return { url: url.href, portal: 'water-window' }
+  }
 }
 
 export class BrowserGuests {
@@ -52,10 +56,10 @@ export class BrowserGuests {
             ? !url.username && !url.password && !this.applicationHost(url)
             : ['about:', 'data:', 'blob:'].includes(url.protocol)
         } catch {}
-        const article = allowed && details.method === 'GET' && details.resourceType === 'mainFrame' ? portalArticle(details.url) : undefined
-        const lease = article && [...this.leases.values()].find(candidate => candidate.partition === partition && candidate.guest?.id === details.webContentsId)
-        if (article && lease && this.authenticatedHosts.ownsSession(lease.owner.contents.session)) {
-          void this.preparePortal(lease, article).then(() => callback({ cancel: lease.guest?.isDestroyed() ?? true }))
+        const destination = allowed && details.method === 'GET' && details.resourceType === 'mainFrame' ? portalDestination(details.url) : undefined
+        const lease = destination && [...this.leases.values()].find(candidate => candidate.partition === partition && candidate.guest?.id === details.webContentsId)
+        if (destination && lease && this.authenticatedHosts.ownsSession(lease.owner.contents.session)) {
+          void this.preparePortal(lease, destination).then(() => callback({ cancel: lease.guest?.isDestroyed() ?? true }))
         } else {
           callback({ cancel: !allowed })
         }
@@ -67,14 +71,14 @@ export class BrowserGuests {
     return { lease, partition }
   }
 
-  private async preparePortal(lease: Lease, url: string): Promise<void> {
+  private async preparePortal(lease: Lease, destination: PortalDestination): Promise<void> {
     const owner = lease.owner
-    const handoff: PortalHandoff = { url, expiresAt: Date.now() + 15_000 }
+    const handoff: PortalHandoff = { ...destination, expiresAt: Date.now() + 15_000 }
     lease.portal = handoff
     try {
       this.owner(owner)
       if (owner.trustedNavigationPending || lease.frame !== owner.contents.mainFrame) return
-      handoff.token = await this.authenticatedHosts.readPortalToken(owner)
+      handoff.token = await this.authenticatedHosts.readPortalToken(owner, handoff.portal)
     } catch {
       if (lease.portal === handoff) lease.portal = undefined
     }
@@ -167,7 +171,7 @@ export class BrowserGuests {
       attached.guest = guest
       if (authenticatedSession) guest.ipc.on('waterbuddy:consume-preview-login', event => {
         const handoff = attached.portal
-        if (!handoff || !event.senderFrame || event.senderFrame !== guest.mainFrame || portalArticle(event.senderFrame.url) !== handoff.url ||
+        if (!handoff || !event.senderFrame || event.senderFrame !== guest.mainFrame || portalDestination(event.senderFrame.url)?.url !== handoff.url ||
           this.leases.get(attachedId) !== attached || attached.frame !== contents.mainFrame || owner.trustedNavigationPending ||
           contents.isDestroyed() || documentOrigin(contents.getURL()) !== owner.trustedOrigin) {
           event.returnValue = null
